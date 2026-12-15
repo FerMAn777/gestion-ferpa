@@ -40,3 +40,6 @@ Cada cambio de un pedido se hace en **los dos lados** (Producción FERPA y Notio
 ## Repo
 - `index.html`: app gestion-ferpa (se sube por la web de GitHub con "Add files via upload").
 - Rama de trabajo de Claude: la que indique la sesión; no crear PR sin que Fermín lo pida.
+
+## Automatizaciones
+- **Avisos de transferencias → Telegram → Bandeja**: ver `automatizaciones/avisos-transferencias.md`. Entorno de Claude Code: `gestion-ferpa` (permite api.telegram.org; token en `TELEGRAM_BOT_TOKEN`). Los movimientos se registran SIEMPRE por la pestaña **Bandeja** del Sheet (la app los importa sola), nunca escribiendo directo en Movimientos (esa pestaña es espejo de solo lectura).
