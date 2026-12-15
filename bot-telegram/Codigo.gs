@@ -25,9 +25,10 @@ const CONFIG = {
   HOJA_BANDEJA: 'Bandeja',
   HOJA_CONFIG: 'Config',
   HOJA_BOT: 'BotNequi',            // registro del bot (se crea sola)
-  BUSQUEDA_GMAIL: 'from:notificaciones@nequi.com.co newer_than:2d',
+  // notificaciones@ = Bre-B (enviaste / recibiste) · somos@ = pagos PSE y facturas
+  BUSQUEDA_GMAIL: 'from:(notificaciones@nequi.com.co OR somos@nequi.com.co) newer_than:2d',
   ETIQUETA_GMAIL: 'FERPA bot',
-  MODELO: 'claude-opus-5-5',
+  MODELO: 'claude-opus-5-5',       // más barato: 'claude-haiku-5-5' (unas 40 veces menos)
   PREGUNTAR_ENTRADAS: true,        // false = solo pregunta por la plata que SALE
 };
 
@@ -74,7 +75,7 @@ function desactivar() {
 
 /** Prueba: toma el último correo de Nequi (aunque sea viejo) y pregunta por él en el grupo. */
 function prueba_ultimoNequi() {
-  const hilos = GmailApp.search('from:notificaciones@nequi.com.co', 0, 1);
+  const hilos = GmailApp.search('from:(notificaciones@nequi.com.co OR somos@nequi.com.co)', 0, 1);
   if (!hilos.length) throw new Error('No hay correos de Nequi en este Gmail.');
   const msgs = hilos[0].getMessages();
   procesarCorreo_(msgs[msgs.length - 1], hojaBot_(), true);
@@ -110,7 +111,7 @@ function revisarCorreo_() {
     hilo.getMessages().forEach(m => {
       if (vistos.has(m.getId())) return;
       if (m.getDate().getTime() < inicio) return;               // correos de antes de activar el bot
-      if (m.getFrom().indexOf('nequi.com.co') < 0) return;
+      if (!/(notificaciones|somos)@nequi\.com\.co/i.test(m.getFrom())) return;
       try {
         procesarCorreo_(m, hoja, false);
         vistos.add(m.getId());
@@ -245,7 +246,7 @@ function revisarResultados_() {
 
 const SISTEMA_EXTRAER =
   'Extraes datos de correos de notificación de Nequi (Colombia). Devuelve el movimiento de dinero que describe el correo. ' +
-  'tipo "salida" si la plata salió de la cuenta (envío, pago, compra, retiro), "entrada" si llegó. ' +
+  'tipo "salida" si la plata salió de la cuenta (envío Bre-B, pago PSE, pago de factura, compra, retiro), "entrada" si llegó. ' +
   'valor en pesos como número entero (291.000 → 291000). contraparte: nombre de la persona o comercio (y la llave o banco si aparece). ' +
   'fecha en formato AAAA-MM-DD; hora como aparece (ej. "6:17 pm"). detalle: dato útil corto (banco de origen, llave, referencia) o "". ' +
   'Si el correo no es un movimiento de dinero (publicidad, código de seguridad, etc.), es_movimiento=false y los demás campos vacíos o 0.';
@@ -332,16 +333,16 @@ function claude_(sistema, usuario, esquema, effort) {
     system: sistema,
     messages: [{ role: 'user', content: usuario }],
     output_config: { effort: effort, format: { type: 'json_schema', schema: esquema } },
-    fallbacks: 'default',
   };
+  // Si Claude rechaza el mensaje, otro modelo lo intenta (Haiku no tiene esta opción)
+  const conRespaldo = CONFIG.MODELO.indexOf('haiku') < 0;
+  if (conRespaldo) body.fallbacks = 'default';
+  const cabeceras = { 'x-api-key': key, 'anthropic-version': '2026-10-21' };
+  if (conRespaldo) cabeceras['anthropic-beta'] = 'server-side-fallback-2026-07-01';
   const r = UrlFetchApp.fetch('https://api.anthropic.com/v1/messages', {
     method: 'post',
     contentType: 'application/json',
-    headers: {
-      'x-api-key': key,
-      'anthropic-version': '2026-10-21',
-      'anthropic-beta': 'server-side-fallback-2026-07-01',
-    },
+    headers: cabeceras,
     payload: JSON.stringify(body),
     muteHttpExceptions: true,
   });

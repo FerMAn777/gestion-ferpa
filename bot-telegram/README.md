@@ -3,7 +3,7 @@
 Cada vez que entra o sale plata de la cuenta Nequi de FERPA, el bot escribe en el grupo de Telegram y pregunta **de qué fue**. Fermín o su papá le responden con texto, Claude lo entiende y el movimiento queda en la **Bandeja** de la app. La app lo registra en *Movimientos* la próxima vez que alguien la abra.
 
 ```
-Correo de Nequi ──► Bot (Google Apps Script) ──► Grupo de Telegram: "¿De qué fue?"
+Correos de Nequi ──► Bot (Google Apps Script) ──► Grupo de Telegram: "¿De qué fue?"
                                                          │ respuesta
                                                          ▼
                      App FERPA ◄── pestaña "Bandeja" ◄── Claude la interpreta
@@ -79,12 +79,13 @@ Correo de Nequi ──► Bot (Google Apps Script) ──► Grupo de Telegram: 
 | Ajuste | Para qué sirve |
 |---|---|
 | `PREGUNTAR_ENTRADAS: false` | Pregunta solo por la plata que **sale** |
-| `MODELO` | El modelo de Claude que se usa (`claude-opus-5-5`) |
+| `MODELO` | El modelo de Claude. `claude-opus-5-5` es el más capaz (unos $0,05 dólares por movimiento); `claude-haiku-5-5` cuesta unas 40 veces menos |
 
 Para apagar el bot, ejecuta **`desactivar`**.
 
 ## Dónde queda cada cosa
 
+- El bot lee los avisos de `notificaciones@nequi.com.co` (Bre-B) y de `somos@nequi.com.co` (pagos PSE y facturas). Los movimientos de los que Nequi no manda correo no le llegan al bot; esos hay que anotarlos a mano en la app.
 - **Pestaña `BotNequi`** (se crea sola): cada correo de Nequi, lo que respondieron y su estado (`pendiente`, `registrado`, `aplicado`, `ignorado`).
 - **Pestaña `Bandeja`**: las filas que la app convierte en movimientos.
 - Si algo falla: en script.google.com abre **Ejecuciones** (menú de la izquierda) para ver los errores.
