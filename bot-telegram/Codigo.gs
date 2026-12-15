@@ -2,13 +2,16 @@
  * FERPA · Bot de movimientos Nequi
  *
  * Qué hace:
- *   1. Cada minuto revisa el Gmail donde llegan los avisos de Nequi
- *      (notificaciones@nequi.com.co).
+ *   1. Recibe los avisos de Nequi por dos caminos:
+ *        - el celular Android (MacroDroid reenvía cada notificación de Nequi), y
+ *        - el Gmail (avisos de Bre-B, PSE y facturas), revisado cada minuto.
+ *      Si el mismo movimiento llega por los dos caminos, pregunta una sola vez.
  *   2. Por cada plata que sale o entra, escribe en el grupo de Telegram:
  *      cuánto, a quién / de quién, fecha y hora, y pregunta "¿De qué fue?".
  *   3. Cuando alguien del grupo RESPONDE a ese mensaje, Claude entiende la
  *      respuesta y la convierte en una fila de la pestaña "Bandeja" del
- *      Google Sheets de la app (gasto, ingreso o abono a un pedido).
+ *      Google Sheets de la app (gasto, abono socio, pago trabajadora, abono a
+ *      pedido, ingreso o traslado entre cajas).
  *   4. La app FERPA toma esa fila y registra el movimiento la próxima vez
  *      que alguien la abra. Si la app no la puede aplicar, el bot avisa.
  *
@@ -16,6 +19,7 @@
  *   ⚙️ Configuración del proyecto → Propiedades del script
  *     TELEGRAM_BOT_TOKEN   (de @BotFather)
  *     ANTHROPIC_API_KEY    (de console.anthropic.com)
+ *     CLAVE_CELULAR        (una palabra secreta inventada por ustedes, para MacroDroid)
  *
  * Primera vez: ejecuta paso1_conectarGrupo() y luego paso2_activar().
  */
@@ -25,15 +29,23 @@ const CONFIG = {
   HOJA_BANDEJA: 'Bandeja',
   HOJA_CONFIG: 'Config',
   HOJA_BOT: 'BotNequi',            // registro del bot (se crea sola)
+  HOJA_CELULAR: 'BotCelular',      // notificaciones que manda MacroDroid (se crea sola)
   // notificaciones@ = Bre-B (enviaste / recibiste) · somos@ = pagos PSE y facturas
   BUSQUEDA_GMAIL: 'from:(notificaciones@nequi.com.co OR somos@nequi.com.co) newer_than:2d',
   ETIQUETA_GMAIL: 'FERPA bot',
-  MODELO: 'claude-opus-5-5',       // más barato: 'claude-haiku-5-5' (unas 40 veces menos)
+  // Modelo para LEER el aviso de Nequi (tarea sencilla: el más barato basta)
+  MODELO_LEER: 'claude-haiku-5-5',
+  // Modelo para ENTENDER la respuesta del grupo y decidir cómo se registra.
+  //   'claude-haiku-5-5'  → el más barato; puede equivocarse más en casos dudosos
+  //   'claude-sonnet-5-5' → recomendado: buen criterio a buen precio
+  //   'claude-opus-5-5'   → el más inteligente y el más caro
+  MODELO_ENTENDER: 'claude-sonnet-5-5',
   PREGUNTAR_ENTRADAS: true,        // false = solo pregunta por la plata que SALE
+  MINUTOS_DUPLICADO: 15,           // mismo valor por celular y por correo en este rango = mismo movimiento
 };
 
-const COLS_BOT = ['gmail_id', 'recibido', 'tipo', 'valor', 'contraparte', 'fecha', 'hora',
-                  'detalle', 'mensajes_bot', 'estado', 'conversacion', 'bandeja_id', 'resumen'];
+const COLS_BOT = ['aviso_id', 'recibido', 'tipo', 'valor', 'contraparte', 'fecha', 'hora',
+                  'detalle', 'mensajes_bot', 'estado', 'conversacion', 'bandeja_id', 'resumen', 'fuente'];
 const COLS_BANDEJA = ['ID', 'Creado', 'Tipo', 'Pedido', 'Cliente', 'Valor', 'Fecha', 'Categoría',
                       'Nota', 'Estado', 'Procesado', 'Resultado', 'Cantidad', 'Precio unit', 'Caja'];
 
@@ -55,15 +67,15 @@ function paso1_conectarGrupo() {
   Logger.log('Grupo conectado: ' + chat.title + ' (' + chat.id + ')');
 }
 
-/** Paso 2: activa la revisión automática cada minuto. Solo avisa de correos que lleguen DESDE AHORA. */
+/** Paso 2: activa la revisión automática cada minuto. Solo avisa de movimientos que lleguen DESDE AHORA. */
 function paso2_activar() {
   ScriptApp.getProjectTriggers()
     .filter(t => t.getHandlerFunction() === 'ciclo')
     .forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('ciclo').timeBased().everyMinutes(1).create();
   setProp_('INICIO_MS', Date.now());
-  hojaBot_(); hojaBandeja_();
-  enviar_('✅ Bot activado. Revisaré el correo de Nequi cada minuto.');
+  hojaBot_(); hojaBandeja_(); colaCelular_();
+  enviar_('✅ Bot activado. Les preguntaré por cada movimiento de Nequi.');
 }
 
 /** Para apagar el bot. */
@@ -78,7 +90,8 @@ function prueba_ultimoNequi() {
   const hilos = GmailApp.search('from:(notificaciones@nequi.com.co OR somos@nequi.com.co)', 0, 1);
   if (!hilos.length) throw new Error('No hay correos de Nequi en este Gmail.');
   const msgs = hilos[0].getMessages();
-  procesarCorreo_(msgs[msgs.length - 1], hojaBot_(), true);
+  const m = msgs[msgs.length - 1];
+  procesarAviso_({ id: m.getId() + '-prueba-' + Date.now(), texto: textoCorreo_(m), fuente: 'correo', prueba: true });
 }
 
 // ════════════════════ CICLO (cada minuto) ════════════════════
@@ -88,6 +101,7 @@ function ciclo() {
   if (!lock.tryLock(5000)) return;
   try {
     paso_('Telegram', revisarTelegram_);
+    paso_('Celular', revisarCelular_);
     paso_('Correo', revisarCorreo_);
     paso_('Resultados', revisarResultados_);
   } finally {
@@ -99,12 +113,75 @@ function paso_(nombre, fn) {
   try { fn(); } catch (e) { console.error(nombre + ': ' + (e && e.stack || e)); }
 }
 
-// ════════════════════ 1. CORREO DE NEQUI ════════════════════
+// ════════════════════ 1a. AVISOS DEL CELULAR (MacroDroid) ════════════════════
+
+/**
+ * MacroDroid manda aquí cada notificación de Nequi (petición POST a la URL de la
+ * aplicación web), con los campos: clave, titulo, texto.
+ * Para que esto funcione: Implementar → Nueva implementación → Aplicación web
+ * (Ejecutar como: yo · Quién tiene acceso: cualquier usuario).
+ */
+function doPost(e) {
+  const p = (e && e.parameter) || {};
+  let datos = p;
+  if (e && e.postData && /json/i.test(e.postData.type || '')) {
+    try { datos = Object.assign({}, p, JSON.parse(e.postData.contents)); } catch (err) {}
+  }
+  const clave = prop_('CLAVE_CELULAR');
+  if (!clave || String(datos.clave || '') !== clave) return respuesta_('clave incorrecta');
+  if (!prop_('INICIO_MS')) return respuesta_('bot sin activar');
+
+  // Solo se guarda en la cola (rápido); el ciclo de cada minuto la procesa.
+  colaCelular_().appendRow([new Date(), celda_(String(datos.titulo || '')), celda_(String(datos.texto || '')), '']);
+  return respuesta_('ok');
+}
+
+/** Procesa las notificaciones del celular que llegaron a la cola. */
+function revisarCelular_() {
+  const hoja = colaCelular_();
+  const v = hoja.getDataRange().getValues();
+  // Última vez que se procesó cada notificación (por su contenido)
+  const ultima = {};
+  filasBot_(hojaBot_()).forEach(f => {
+    if (f.fuente !== 'celular') return;
+    const h = String(f.aviso_id).split('~')[0], t = new Date(f.recibido).getTime();
+    if (!(ultima[h] > t)) ultima[h] = t;
+  });
+  for (let i = 1; i < v.length; i++) {
+    if (v[i][3]) continue;                                   // ya procesada
+    const recibido = v[i][0], titulo = String(v[i][1]), texto = String(v[i][2]);
+    const h = 'CEL-' + Utilities.base64EncodeWebSafe(
+      Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, titulo + '|' + texto)).slice(0, 16);
+    const t = new Date(recibido).getTime();
+    try {
+      // Si la MISMA notificación llega otra vez en menos de 3 minutos, es repetida (Nequi la actualizó).
+      // Dos compras iguales en días u horas distintas sí se preguntan las dos.
+      if (!(ultima[h] && Math.abs(t - ultima[h]) < 3 * 60000)) {
+        ultima[h] = t;
+        procesarAviso_({ id: h + '~' + t, fuente: 'celular', texto: ('Notificación del celular (app Nequi)\nTítulo: ' + titulo +
+          '\nTexto: ' + texto + '\nRecibida: ' + recibido).slice(0, 3000) });
+      }
+      hoja.getRange(i + 1, 4).setValue('procesada ' + new Date().toLocaleString());
+    } catch (e) {
+      console.error('Celular fila ' + (i + 1) + ': ' + e);   // se reintenta en el siguiente minuto
+    }
+  }
+}
+
+function colaCelular_() {
+  const libro = libro_();
+  let h = libro.getSheetByName(CONFIG.HOJA_CELULAR);
+  if (!h) { h = libro.insertSheet(CONFIG.HOJA_CELULAR); h.appendRow(['Recibida', 'Título', 'Texto', 'Procesada']); h.setFrozenRows(1); }
+  return h;
+}
+
+function respuesta_(t) { return ContentService.createTextOutput(t); }
+
+// ════════════════════ 1b. CORREO DE NEQUI ════════════════════
 
 function revisarCorreo_() {
   const inicio = Number(prop_('INICIO_MS') || Date.now());
-  const hoja = hojaBot_();
-  const vistos = new Set(filasBot_(hoja).map(f => f.gmail_id));
+  const vistos = new Set(filasBot_(hojaBot_()).map(f => f.aviso_id));
   const etiqueta = GmailApp.getUserLabelByName(CONFIG.ETIQUETA_GMAIL) || GmailApp.createLabel(CONFIG.ETIQUETA_GMAIL);
   const hilos = GmailApp.search(CONFIG.BUSQUEDA_GMAIL, 0, 30);
   hilos.forEach(hilo => {
@@ -113,7 +190,7 @@ function revisarCorreo_() {
       if (m.getDate().getTime() < inicio) return;               // correos de antes de activar el bot
       if (!/(notificaciones|somos)@nequi\.com\.co/i.test(m.getFrom())) return;
       try {
-        procesarCorreo_(m, hoja, false);
+        procesarAviso_({ id: m.getId(), texto: textoCorreo_(m), fuente: 'correo' });
         vistos.add(m.getId());
         hilo.addLabel(etiqueta);
       } catch (e) {
@@ -123,28 +200,45 @@ function revisarCorreo_() {
   });
 }
 
-function procesarCorreo_(m, hoja, esPrueba) {
-  const texto = ('Asunto: ' + m.getSubject() + '\nFecha del correo: ' + m.getDate() + '\n\n' +
-                 (m.getPlainBody() || htmlATexto_(m.getBody()))).slice(0, 6000);
-  const d = claude_(SISTEMA_EXTRAER, texto, ESQUEMA_EXTRAER, 'low');
+function textoCorreo_(m) {
+  return ('Correo de Nequi\nAsunto: ' + m.getSubject() + '\nFecha del correo: ' + m.getDate() + '\n\n' +
+          (m.getPlainBody() || htmlATexto_(m.getBody()))).slice(0, 6000);
+}
+
+// ════════════════════ 1c. PREGUNTAR EN EL GRUPO ════════════════════
+
+function procesarAviso_(aviso) {
+  const hoja = hojaBot_();
+  const d = claude_(CONFIG.MODELO_LEER, SISTEMA_EXTRAER, aviso.texto, ESQUEMA_EXTRAER, 'low');
   const base = {
-    gmail_id: m.getId() + (esPrueba ? '-prueba-' + Date.now() : ''),
-    recibido: new Date(), tipo: d.tipo, valor: d.valor, contraparte: d.contraparte,
+    aviso_id: aviso.id, recibido: new Date(), tipo: d.tipo, valor: d.valor, contraparte: d.contraparte,
     fecha: d.fecha, hora: d.hora, detalle: d.detalle, mensajes_bot: '', conversacion: '[]',
-    bandeja_id: '', resumen: '',
+    bandeja_id: '', resumen: '', fuente: aviso.fuente,
   };
   if (!d.es_movimiento || !(d.valor > 0) || (d.tipo === 'entrada' && !CONFIG.PREGUNTAR_ENTRADAS)) {
     agregarFilaBot_(hoja, Object.assign(base, { estado: 'ignorado' }));
     return;
   }
+  // ¿Ya llegó este mismo movimiento por el otro camino (celular / correo)?
+  if (!aviso.prueba) {
+    const ahora = Date.now();
+    const gemelo = filasBot_(hoja).find(f =>
+      f.fuente && f.fuente !== aviso.fuente && f.estado !== 'ignorado' && f.estado !== 'duplicado' &&
+      f.tipo === d.tipo && Number(f.valor) === Number(d.valor) &&
+      Math.abs(ahora - new Date(f.recibido).getTime()) < CONFIG.MINUTOS_DUPLICADO * 60000);
+    if (gemelo) {
+      agregarFilaBot_(hoja, Object.assign(base, { estado: 'duplicado', resumen: 'Igual a ' + gemelo.aviso_id }));
+      return;
+    }
+  }
   const sale = d.tipo === 'salida';
   const msg = enviar_(
-    (sale ? '💸 SALIÓ plata de Nequi' : '💰 ENTRÓ plata a Nequi') + (esPrueba ? ' (PRUEBA)' : '') + '\n\n' +
+    (sale ? '💸 SALIÓ plata de Nequi' : '💰 ENTRÓ plata a Nequi') + (aviso.prueba ? ' (PRUEBA)' : '') + '\n\n' +
     '💵 ' + pesos_(d.valor) + '\n' +
     (sale ? '👤 Para: ' : '👤 De: ') + (d.contraparte || '—') + '\n' +
     (d.detalle ? 'ℹ️ ' + d.detalle + '\n' : '') +
     '📅 ' + fechaBonita_(d.fecha) + (d.hora ? ' · ' + d.hora : '') + '\n\n' +
-    (sale ? '¿De qué fue este gasto?' : '¿De qué fue? (¿abono de qué pedido / cliente?)') + '\n' +
+    (sale ? '¿De qué fue?' : '¿De qué fue? (¿abono de qué pedido / cliente?)') + '\n' +
     '↩️ Respondan a este mensaje.'
   );
   agregarFilaBot_(hoja, Object.assign(base, { estado: 'pendiente', mensajes_bot: String(msg.message_id) }));
@@ -174,11 +268,11 @@ function atenderMensaje_(m) {
 
   if (/^\/pendientes/i.test(texto)) {
     enviar_(pendientes.length
-      ? '⏳ Movimientos sin explicar:\n\n' + pendientes.map(f =>
-          '• ' + pesos_(f.valor) + (f.tipo === 'salida' ? ' para ' : ' de ') + f.contraparte + ' — ' + fechaBonita_(f.fecha)).join('\n')
+      ? '⏳ Movimientos sin explicar: ' + pendientes.length + '. Les vuelvo a mandar cada uno para que respondan ahí.'
       : '✅ No hay movimientos pendientes.', m.message_id);
     pendientes.forEach(f => {
-      const nuevo = enviar_('↩️ Respondan aquí: ' + pesos_(f.valor) + (f.tipo === 'salida' ? ' para ' : ' de ') + f.contraparte + ' — ¿de qué fue?');
+      const nuevo = enviar_('↩️ ' + pesos_(f.valor) + (f.tipo === 'salida' ? ' para ' : ' de ') + f.contraparte +
+                            ' — ' + fechaBonita_(f.fecha) + ' ' + (f.hora || '') + '\n¿De qué fue?');
       actualizarFilaBot_(hoja, f, { mensajes_bot: f.mensajes_bot + ',' + nuevo.message_id });
     });
     return;
@@ -201,7 +295,7 @@ function atenderMensaje_(m) {
   const conv = JSON.parse(fila.conversacion || '[]');
   conv.push({ de: autor, texto: texto });
 
-  const r = claude_(SISTEMA_INTERPRETAR, contextoInterpretar_(fila, conv), ESQUEMA_INTERPRETAR, 'medium');
+  const r = claude_(CONFIG.MODELO_ENTENDER, SISTEMA_INTERPRETAR, contextoInterpretar_(fila, conv), ESQUEMA_INTERPRETAR, 'medium');
 
   if (r.accion === 'preguntar') {
     conv.push({ de: 'bot', texto: r.pregunta });
@@ -210,9 +304,15 @@ function atenderMensaje_(m) {
     return;
   }
 
-  const idBandeja = 'NEQ-' + fila.gmail_id;
+  if (r.tipo === 'omitir') {
+    actualizarFilaBot_(hoja, fila, { estado: 'omitido', conversacion: JSON.stringify(conv), resumen: r.resumen });
+    enviar_('👌 No lo registro en la app: ' + r.resumen, m.message_id);
+    return;
+  }
+
+  const idBandeja = 'NEQ-' + fila.aviso_id;
   hojaBandeja_().appendRow([idBandeja, new Date(), r.tipo, r.pedido, r.cliente, Number(fila.valor),
-                            fila.fecha, r.categoria, r.nota, '', '', '', '', '', ''].map(celda_));
+                            fila.fecha, r.categoria, r.nota, '', '', '', '', '', r.caja].map(celda_));
   actualizarFilaBot_(hoja, fila, { estado: 'registrado', conversacion: JSON.stringify(conv), bandeja_id: idBandeja, resumen: r.resumen });
   enviar_('✅ Anotado: ' + r.resumen + '\n(Se registra en la app en cuanto alguien la abra.)', m.message_id);
 }
@@ -232,12 +332,12 @@ function revisarResultados_() {
     if (!b) return;
     if (b.estado === 'procesado') actualizarFilaBot_(hoja, f, { estado: 'aplicado' });
     if (b.estado === 'error') {
-      actualizarFilaBot_(hoja, f, { estado: 'pendiente', conversacion: JSON.stringify(
-        JSON.parse(f.conversacion || '[]').concat([{ de: 'app', texto: 'La app no lo pudo registrar: ' + b.resultado }])) });
+      const conv = JSON.parse(f.conversacion || '[]').concat([{ de: 'app', texto: 'La app no lo pudo registrar: ' + b.resultado }]);
       const ids = String(f.mensajes_bot).split(',');
       const aviso = enviar_('⚠️ La app no pudo registrar ' + pesos_(f.valor) + ' (' + f.contraparte + '):\n' + b.resultado +
                             '\n\n↩️ Respondan a este mensaje con la corrección.', ids[0]);
-      actualizarFilaBot_(hoja, f, { mensajes_bot: f.mensajes_bot + ',' + aviso.message_id });
+      actualizarFilaBot_(hoja, f, { estado: 'pendiente', conversacion: JSON.stringify(conv),
+                                    mensajes_bot: f.mensajes_bot + ',' + aviso.message_id });
     }
   });
 }
@@ -245,11 +345,15 @@ function revisarResultados_() {
 // ════════════════════ CLAUDE ════════════════════
 
 const SISTEMA_EXTRAER =
-  'Extraes datos de correos de notificación de Nequi (Colombia). Devuelve el movimiento de dinero que describe el correo. ' +
-  'tipo "salida" si la plata salió de la cuenta (envío Bre-B, pago PSE, pago de factura, compra, retiro), "entrada" si llegó. ' +
-  'valor en pesos como número entero (291.000 → 291000). contraparte: nombre de la persona o comercio (y la llave o banco si aparece). ' +
-  'fecha en formato AAAA-MM-DD; hora como aparece (ej. "6:17 pm"). detalle: dato útil corto (banco de origen, llave, referencia) o "". ' +
-  'Si el correo no es un movimiento de dinero (publicidad, código de seguridad, etc.), es_movimiento=false y los demás campos vacíos o 0.';
+  'Extraes datos de avisos de Nequi (Colombia): correos o notificaciones del celular. Devuelve el movimiento de dinero que describe. ' +
+  'tipo "salida" si la plata salió de la cuenta (envío a otra persona, envío Bre-B, pago con QR, compra con tarjeta, pago PSE, ' +
+  'pago de factura, retiro en cajero o corresponsal), "entrada" si llegó (recibiste plata, recarga, depósito). ' +
+  'valor en pesos como número entero (291.000 → 291000; $7.190,00 → 7190). ' +
+  'contraparte: nombre de la persona, comercio o entidad (ej. "ANDERSON SANCHEZ", "TIENDAS ARA", "Recarga desde Bancolombia", "Retiro en cajero"). ' +
+  'fecha en formato AAAA-MM-DD (si el aviso no la trae, usa la fecha en que se recibió); hora como aparece (ej. "6:17 pm") o "". ' +
+  'detalle: dato útil corto (banco, llave, referencia, "pago con QR", "compra con tarjeta") o "". ' +
+  'Si no es un movimiento de dinero ya realizado (publicidad, código de seguridad, recordatorio, saldo, intento fallido o rechazado), ' +
+  'es_movimiento=false y los demás campos vacíos o 0.';
 
 const ESQUEMA_EXTRAER = {
   type: 'object',
@@ -268,19 +372,34 @@ const ESQUEMA_EXTRAER = {
 
 const SISTEMA_INTERPRETAR =
   'Eres el asistente contable de FERPA, una empresa familiar de ropa deportiva (uniformes, camisetas sublimadas) en Neiva, Colombia. ' +
-  'Fermín y su papá te explican por Telegram de qué fue un movimiento de la cuenta Nequi de la empresa. ' +
-  'Tu trabajo: convertir esa explicación en UN registro para la app FERPA.\n\n' +
-  'Reglas de la app:\n' +
-  '- Plata que SALE → tipo "gasto". Elige la categoría de la lista de categorías usadas (respeta mayúsculas y tildes). ' +
-  'Solo inventa una nueva si de verdad ninguna sirve.\n' +
-  '- Plata que ENTRA de un cliente para un pedido → tipo "abono", con el ID del pedido en "pedido" (ej. PED-012) y el cliente en "cliente". ' +
-  'El valor no puede superar el saldo del pedido. Si no sabes cuál pedido es y hay varios del cliente, pregunta.\n' +
-  '- Otra plata que ENTRA (aporte de socio, préstamo, otro ingreso) → tipo "ingreso" con su categoría (ej. "Abono socio", "Otro ingreso").\n' +
-  '- "nota": descripción corta al estilo de la app, por ejemplo "Tela FACOL — NEQUI Fermín", "Cuellos — Julia Hernandez NEQUI", ' +
-  '"Transporte tela — NEQUI". Para abonos, la nota puede ir vacía o con un detalle útil.\n' +
-  '- Si la respuesta es suficiente, accion="registrar" y "pregunta" vacía. Si falta algo importante o es ambigua, ' +
-  'accion="preguntar" con UNA pregunta corta y concreta (puedes sugerir opciones). No preguntes por lo que ya sabes del correo.\n' +
-  '- "resumen": una línea para confirmar en el grupo, ej. "Gasto $20.000 · Tela · Tela FACOL — NEQUI Fermín".\n' +
+  'Socios: Fermín Padre (55%), Fermín Hijo (35%, también le dicen Fercho o Fermín Mauricio) y Catalina (10%). ' +
+  'Trabajadoras: María y Angie. La cuenta Nequi es la "cuenta" de la empresa; además cada Fermín puede tener efectivo de la empresa ' +
+  '(cajas "padre" e "hijo"). Fermín y su papá te explican por Telegram de qué fue un movimiento de Nequi. ' +
+  'Tu trabajo: convertirlo en UN registro para la app FERPA, igual a como ellos lo registran (mira los ejemplos de la app).\n\n' +
+  'Tipos de registro:\n' +
+  '1. "gasto" (plata que SALE para la empresa): elige la categoría de la lista de la app, respetando mayúsculas y tildes ' +
+  '(Tela, Insumos, Confección, Encomienda, Gasolina empresa, Plotter - ESS Colombia, DTF, Medias, Servicio Luz, etc.). ' +
+  'Si es para un pedido, menciónalo en la nota. Solo inventa una categoría nueva si de verdad ninguna sirve.\n' +
+  '2. Abono a un socio: cuando la plata es para un socio o para algo personal de un socio (retiro de ganancias, compra personal, ' +
+  '"eso es de mi papá", "personal de Fercho"). Es tipo "gasto" con categoría "Abono socio", cliente "Fermín Padre", "Fermín Hijo" o ' +
+  '"Catalina", y nota "Abono socio — <Socio> (<concepto>)". Si dicen "personal" sin decir de quién, pregunta de cuál socio.\n' +
+  '3. Pago a trabajadora: tipo "gasto", categoría "Pago trabajadora", cliente "María" o "Angie", nota "Pago <nombre> — <detalle>".\n' +
+  '4. "abono" (plata que ENTRA de un cliente para un pedido): pon el ID del pedido en "pedido" (ej. PED-012) y el cliente en "cliente". ' +
+  'El valor no puede superar el saldo del pedido. Si hay varios pedidos posibles, pregunta cuál (muestra los IDs y clientes).\n' +
+  '5. "ingreso": otra plata que ENTRA (depósito de efectivo de fuera, aporte, otro ingreso) con su categoría (ej. "Otro ingreso", "Pago pedido").\n' +
+  '6. "traslado": plata que solo cambia de caja de la empresa, sin ganarse ni gastarse. Ej.: retiro en cajero para que un Fermín ' +
+  'tenga efectivo de la empresa → caja "cuenta>padre" o "cuenta>hijo"; consignar efectivo de la empresa a Nequi → "padre>cuenta" o "hijo>cuenta". ' +
+  'Usa el campo "caja" con "origen>destino". Si no sabes quién tiene el efectivo, pregunta.\n' +
+  '7. "omitir": no se registra en la app (pasar plata entre cuentas propias que la app no lleva, devolución que se anula, error), ' +
+  'solo si ellos lo dicen claramente.\n\n' +
+  'Reglas:\n' +
+  '- "caja": vacío para gasto, ingreso y abono (sale o entra por Nequi = cuenta). Solo se llena en traslados.\n' +
+  '- "nota": descripción corta al estilo de la app, por ejemplo "Tela — PORTOFINO", "Confección TEO — Teotiste Villabona", ' +
+  '"Abono socio — Fermín Padre (mercado)", "Encomienda — Inter Rapidísimo".\n' +
+  '- Si la respuesta es suficiente, accion="registrar" y "pregunta" vacía. Si falta algo importante o es ambigua, accion="preguntar" ' +
+  'con UNA pregunta corta y concreta, con opciones si ayuda. No preguntes lo que ya sabes del aviso.\n' +
+  '- Ten en cuenta toda la conversación: si el bot ya preguntó, la última respuesta contesta esa pregunta.\n' +
+  '- "resumen": una línea para confirmar en el grupo, ej. "Gasto $20.000 · Tela · Tela — PORTOFINO" o "Abono socio $50.000 · Fermín Hijo".\n' +
   '- Campos que no aplican van como "".';
 
 const ESQUEMA_INTERPRETAR = {
@@ -288,24 +407,32 @@ const ESQUEMA_INTERPRETAR = {
   properties: {
     accion: { type: 'string', enum: ['registrar', 'preguntar'] },
     pregunta: { type: 'string' },
-    tipo: { type: 'string', enum: ['gasto', 'ingreso', 'abono'] },
+    tipo: { type: 'string', enum: ['gasto', 'ingreso', 'abono', 'traslado', 'omitir'] },
     pedido: { type: 'string' },
     cliente: { type: 'string' },
     categoria: { type: 'string' },
     nota: { type: 'string' },
+    caja: { type: 'string' },
     resumen: { type: 'string' },
   },
-  required: ['accion', 'pregunta', 'tipo', 'pedido', 'cliente', 'categoria', 'nota', 'resumen'],
+  required: ['accion', 'pregunta', 'tipo', 'pedido', 'cliente', 'categoria', 'nota', 'caja', 'resumen'],
   additionalProperties: false,
 };
 
 function contextoInterpretar_(fila, conv) {
   const estado = leerEstadoApp_();
   const movs = estado.movimientos || [];
-  const cuenta = {};
-  movs.forEach(x => { const k = (x.tipo === 'entrada' ? 'entrada: ' : 'salida: ') + x.cat; cuenta[k] = (cuenta[k] || 0) + 1; });
-  const categorias = Object.keys(cuenta).sort((a, b) => cuenta[b] - cuenta[a]);
-  const recientes = movs.slice(-25).map(x => x.fecha + ' | ' + x.tipo + ' | ' + x.cat + ' | ' + x.desc + ' | ' + x.valor);
+  // Por cada categoría: cuántas veces se usa y algunos ejemplos de descripción
+  const cats = {};
+  movs.forEach(x => {
+    const k = (x.tipo === 'entrada' ? 'entrada' : 'salida') + ' · ' + x.cat;
+    if (!cats[k]) cats[k] = { n: 0, ej: [] };
+    cats[k].n++;
+    if (x.desc && cats[k].ej.indexOf(x.desc) < 0 && cats[k].ej.length < 4) cats[k].ej.push(x.desc);
+  });
+  const categorias = Object.keys(cats).sort((a, b) => cats[b].n - cats[a].n)
+    .map(k => k + ' (' + cats[k].n + '): ' + cats[k].ej.join(' ; '));
+  const recientes = movs.slice(-15).map(x => x.fecha + ' | ' + x.tipo + ' | ' + x.cat + ' | ' + x.desc + ' | ' + x.valor);
   const pedidos = (estado.pedidos || [])
     .filter(p => (p.saldo || 0) > 0 && p.estado !== 'cancelado')
     .slice(-80)
@@ -319,23 +446,23 @@ function contextoInterpretar_(fila, conv) {
     'Fecha: ' + fila.fecha + ' ' + (fila.hora || '') + '\n\n' +
     '## Conversación en el grupo (la última es la más reciente)\n' +
     conv.map(c => c.de + ': ' + c.texto).join('\n') + '\n\n' +
-    '## Categorías usadas en la app (de más a menos usada)\n' + categorias.join('\n') + '\n\n' +
+    '## Categorías de la app (tipo · categoría (veces usada): ejemplos de descripción)\n' + categorias.join('\n') + '\n\n' +
     '## Últimos movimientos registrados (fecha | tipo | categoría | descripción | valor)\n' + recientes.join('\n') + '\n\n' +
     '## Pedidos con saldo pendiente (id | cliente | descripción | total | saldo)\n' + (pedidos.join('\n') || '(ninguno)');
 }
 
-function claude_(sistema, usuario, esquema, effort) {
+function claude_(modelo, sistema, usuario, esquema, effort) {
   const key = prop_('ANTHROPIC_API_KEY');
   if (!key) throw new Error('Falta ANTHROPIC_API_KEY en Propiedades del script');
   const body = {
-    model: CONFIG.MODELO,
+    model: modelo,
     max_tokens: 16000,
     system: sistema,
     messages: [{ role: 'user', content: usuario }],
     output_config: { effort: effort, format: { type: 'json_schema', schema: esquema } },
   };
   // Si Claude rechaza el mensaje, otro modelo lo intenta (Haiku no tiene esta opción)
-  const conRespaldo = CONFIG.MODELO.indexOf('haiku') < 0;
+  const conRespaldo = modelo.indexOf('haiku') < 0;
   if (conRespaldo) body.fallbacks = 'default';
   const cabeceras = { 'x-api-key': key, 'anthropic-version': '2026-10-21' };
   if (conRespaldo) cabeceras['anthropic-beta'] = 'server-side-fallback-2026-07-01';
