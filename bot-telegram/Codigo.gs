@@ -86,9 +86,11 @@ function desactivar() {
     .forEach(t => ScriptApp.deleteTrigger(t));
 }
 
-/** Prueba: toma el último correo de Nequi (aunque sea viejo) y pregunta por él en el grupo. */
+/** Prueba: toma el último correo de un movimiento de Nequi (aunque sea viejo) y pregunta por él en el grupo. */
 function prueba_ultimoNequi() {
-  const hilos = GmailApp.search('from:(notificaciones@nequi.com.co OR somos@nequi.com.co)', 0, 1);
+  // Solo correos de plata (no avisos de inicio de sesión ni publicidad)
+  const hilos = GmailApp.search('from:(notificaciones@nequi.com.co OR somos@nequi.com.co) ' +
+    '(Recibiste OR Enviaste OR Pagaste OR "Pago exitoso")', 0, 1);
   if (!hilos.length) throw new Error('No hay correos de Nequi en este Gmail.');
   const msgs = hilos[0].getMessages();
   const m = msgs[msgs.length - 1];
