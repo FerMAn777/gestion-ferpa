@@ -224,7 +224,8 @@ function procesarAviso_(aviso) {
   if (!aviso.prueba) {
     const ahora = Date.now();
     const gemelo = filasBot_(hoja).find(f =>
-      f.fuente && f.fuente !== aviso.fuente && f.estado !== 'ignorado' && f.estado !== 'duplicado' &&
+      (f.fuente === 'celular' || f.fuente === 'correo') && f.fuente !== aviso.fuente &&
+      f.estado !== 'ignorado' && f.estado !== 'duplicado' &&
       f.tipo === d.tipo && Number(f.valor) === Number(d.valor) &&
       Math.abs(ahora - new Date(f.recibido).getTime()) < CONFIG.MINUTOS_DUPLICADO * 60000);
     if (gemelo) {
@@ -279,6 +280,23 @@ function atenderMensaje_(m) {
     });
     return;
   }
+  const soy = texto.match(/^\/soy(?:@\w+)?\s+(.*)$/i);
+  if (soy) {
+    const caja = /padre|papa|viejo/i.test(soy[1]) ? 'padre' : /hijo|fercho/i.test(soy[1]) ? 'hijo' : '';
+    if (!caja) { enviar_('Escribe /soy padre o /soy hijo', m.message_id); return; }
+    setProp_('CAJA_' + m.from.id, caja);
+    enviar_('👍 Listo: lo que ' + m.from.first_name + ' anote en efectivo sale de la caja de Fermín ' + (caja === 'padre' ? 'Padre' : 'Hijo') + '.', m.message_id);
+    return;
+  }
+  if (/^\/(start|ayuda|help)/i.test(texto)) {
+    enviar_('Así funciono:\n' +
+      '• Cuando entra o sale plata de Nequi, les pregunto aquí. Respondan a mi mensaje (mantener presionado → Responder).\n' +
+      '• Para anotar algo en EFECTIVO, escríbanlo normal, ej.: "pagué 20 mil de gasolina en efectivo" o "me dieron 150 mil de abono del pedido de Juan".\n' +
+      '• /soy padre o /soy hijo → para saber de qué caja de efectivo sale lo que cada uno anota.\n' +
+      '• /pendientes → los movimientos que faltan por explicar.\n' +
+      '• Pueden mandar notas de voz.', m.message_id);
+    return;
+  }
   if (texto.startsWith('/')) return;
 
   let fila = null;
@@ -286,11 +304,6 @@ function atenderMensaje_(m) {
     const id = String(m.reply_to_message.message_id);
     fila = pendientes.find(f => String(f.mensajes_bot).split(',').indexOf(id) >= 0);
     if (!fila) return; // respondieron a otro mensaje que no es un movimiento pendiente
-  } else if (pendientes.length === 1) {
-    fila = pendientes[0];
-  } else {
-    if (pendientes.length > 1) enviar_('Hay ' + pendientes.length + ' movimientos pendientes. Respondan directamente al mensaje del movimiento (mantener presionado → Responder).', m.message_id);
-    return;
   }
 
   if (esVoz) {
@@ -300,10 +313,28 @@ function atenderMensaje_(m) {
   const oido = esVoz ? '🎤 Entendí: "' + texto + '"\n' : '';
 
   const autor = [m.from.first_name, m.from.last_name].filter(Boolean).join(' ');
+  const cajaAutor = prop_('CAJA_' + m.from.id) || '';
+  let nuevo = false;
+  if (!fila) {
+    // Mensaje suelto (no es respuesta): puede ser un movimiento nuevo, por ejemplo en efectivo
+    nuevo = true;
+    fila = { aviso_id: 'MAN-' + m.chat.id + '-' + m.message_id, recibido: new Date(), tipo: '', valor: 0, contraparte: '',
+             fecha: hoy_(), hora: '', detalle: '', mensajes_bot: String(m.message_id), estado: 'pendiente',
+             conversacion: '[]', bandeja_id: '', resumen: '', fuente: 'manual' };
+  }
   const conv = JSON.parse(fila.conversacion || '[]');
-  conv.push({ de: autor, texto: (esVoz ? '(nota de voz) ' : '') + texto });
+  conv.push({ de: autor + (cajaAutor ? ' (caja ' + cajaAutor + ')' : ''), texto: (esVoz ? '(nota de voz) ' : '') + texto });
 
   const r = claude_(CONFIG.MODELO_ENTENDER, SISTEMA_INTERPRETAR, contextoInterpretar_(fila, conv), ESQUEMA_INTERPRETAR, 'medium');
+
+  if (r.accion === 'ignorar') {
+    if (!nuevo) enviar_(oido + '🤔 No entendí. ¿De qué fue este movimiento?', m.message_id);
+    return;                                  // charla normal del grupo: no se responde
+  }
+  if (nuevo) { agregarFilaBot_(hoja, fila); fila = filasBot_(hoja).pop(); }
+  const esManual = fila.fuente === 'manual';
+  if (esManual && r.valor > 0) actualizarFilaBot_(hoja, fila, { valor: r.valor, fecha: r.fecha || fila.fecha,
+    tipo: ['ingreso', 'abono'].indexOf(r.tipo) >= 0 ? 'entrada' : 'salida', contraparte: r.nota || r.cliente || '' });
 
   if (r.accion === 'preguntar') {
     conv.push({ de: 'bot', texto: r.pregunta });
@@ -318,7 +349,12 @@ function atenderMensaje_(m) {
     return;
   }
 
-  const idBandeja = 'NEQ-' + fila.aviso_id;
+  if (!(Number(fila.valor) > 0)) {
+    const p = enviar_(oido + '🤔 ¿Cuánto fue?', m.message_id);
+    actualizarFilaBot_(hoja, fila, { conversacion: JSON.stringify(conv), mensajes_bot: fila.mensajes_bot + ',' + p.message_id });
+    return;
+  }
+  const idBandeja = (esManual ? '' : 'NEQ-') + fila.aviso_id;
   hojaBandeja_().appendRow([idBandeja, new Date(), r.tipo, r.pedido, r.cliente, Number(fila.valor),
                             fila.fecha, r.categoria, r.nota, '', '', '', '', '', r.caja].map(celda_));
   actualizarFilaBot_(hoja, fila, { estado: 'registrado', conversacion: JSON.stringify(conv), bandeja_id: idBandeja, resumen: r.resumen });
@@ -400,8 +436,18 @@ const SISTEMA_INTERPRETAR =
   'Usa el campo "caja" con "origen>destino". Si no sabes quién tiene el efectivo, pregunta.\n' +
   '7. "omitir": no se registra en la app (pasar plata entre cuentas propias que la app no lleva, devolución que se anula, error), ' +
   'solo si ellos lo dicen claramente.\n\n' +
+  'Movimientos escritos a mano (no vienen de Nequi): a veces escriben en el grupo un movimiento en EFECTIVO ' +
+  '(ej. "pagué 20 mil de gasolina en efectivo", "me dieron 150 mil de abono del pedido de Juan"). Entonces:\n' +
+  '- Saca el valor (en pesos, número entero; "20 mil" → 20000) y la fecha (AAAA-MM-DD; hoy si no la dicen, ' +
+  '"ayer" = el día anterior). Si falta el valor, pregunta.\n' +
+  '- "caja": de qué efectivo sale o a cuál entra: "padre" o "hijo". Por defecto la caja de quien escribe (aparece entre paréntesis ' +
+  'junto a su nombre); si no aparece y no lo dicen, pregunta si es el efectivo de Fermín Padre o de Fermín Hijo.\n' +
+  '- Si dicen que fue por Nequi, recuerda que esos movimientos llegan solos al grupo: pregunta si es uno que no llegó, ' +
+  'para no registrarlo dos veces; si es así, caja "cuenta".\n' +
+  '- Si el mensaje no es un movimiento de plata (saludo, comentario, "gracias", "ok"), accion="ignorar".\n\n' +
   'Reglas:\n' +
-  '- "caja": vacío para gasto, ingreso y abono (sale o entra por Nequi = cuenta). Solo se llena en traslados.\n' +
+  '- "caja" en movimientos de Nequi: vacío para gasto, ingreso y abono (sale o entra por la cuenta). En traslados va "origen>destino".\n' +
+  '- "valor" y "fecha": en movimientos de Nequi pon 0 y "" (ya se saben); en los escritos a mano, el valor y la fecha.\n' +
   '- "nota": descripción corta al estilo de la app, por ejemplo "Tela — PORTOFINO", "Confección TEO — Teotiste Villabona", ' +
   '"Abono socio — Fermín Padre (mercado)", "Encomienda — Inter Rapidísimo".\n' +
   '- Si la respuesta es suficiente, accion="registrar" y "pregunta" vacía. Si falta algo importante o es ambigua, accion="preguntar" ' +
@@ -413,7 +459,7 @@ const SISTEMA_INTERPRETAR =
 const ESQUEMA_INTERPRETAR = {
   type: 'object',
   properties: {
-    accion: { type: 'string', enum: ['registrar', 'preguntar'] },
+    accion: { type: 'string', enum: ['registrar', 'preguntar', 'ignorar'] },
     pregunta: { type: 'string' },
     tipo: { type: 'string', enum: ['gasto', 'ingreso', 'abono', 'traslado', 'omitir'] },
     pedido: { type: 'string' },
@@ -421,9 +467,11 @@ const ESQUEMA_INTERPRETAR = {
     categoria: { type: 'string' },
     nota: { type: 'string' },
     caja: { type: 'string' },
+    valor: { type: 'number' },
+    fecha: { type: 'string' },
     resumen: { type: 'string' },
   },
-  required: ['accion', 'pregunta', 'tipo', 'pedido', 'cliente', 'categoria', 'nota', 'caja', 'resumen'],
+  required: ['accion', 'pregunta', 'tipo', 'pedido', 'cliente', 'categoria', 'nota', 'caja', 'valor', 'fecha', 'resumen'],
   additionalProperties: false,
 };
 
@@ -446,6 +494,15 @@ function contextoInterpretar_(fila, conv) {
     .slice(-80)
     .map(p => p.id + ' | ' + p.cliente + ' | ' + (p.desc || p.tipo || '') + ' | total ' + p.total + ' | saldo ' + p.saldo);
 
+  const general =
+    '## Categorías de la app (tipo · categoría (veces usada): ejemplos de descripción)\n' + categorias.join('\n') + '\n\n' +
+    '## Últimos movimientos registrados (fecha | tipo | categoría | descripción | valor)\n' + recientes.join('\n') + '\n\n' +
+    '## Pedidos con saldo pendiente (id | cliente | descripción | total | saldo)\n' + (pedidos.join('\n') || '(ninguno)');
+  if (fila.fuente === 'manual') {
+    return '## Mensaje escrito a mano en el grupo (NO viene de Nequi)\nHoy es ' + hoy_() + '.\n' +
+      (Number(fila.valor) > 0 ? 'Valor ya dicho: ' + pesos_(fila.valor) + ' · fecha ' + fila.fecha + '\n' : '') + '\n' +
+      '## Conversación en el grupo (la última es la más reciente)\n' + conv.map(c => c.de + ': ' + c.texto).join('\n') + '\n\n' + general;
+  }
   return '## Movimiento de Nequi\n' +
     'Tipo: ' + fila.tipo + ' (' + (fila.tipo === 'salida' ? 'salió plata' : 'entró plata') + ')\n' +
     'Valor: ' + pesos_(fila.valor) + '\n' +
@@ -453,10 +510,7 @@ function contextoInterpretar_(fila, conv) {
     'Detalle: ' + (fila.detalle || '—') + '\n' +
     'Fecha: ' + fila.fecha + ' ' + (fila.hora || '') + '\n\n' +
     '## Conversación en el grupo (la última es la más reciente)\n' +
-    conv.map(c => c.de + ': ' + c.texto).join('\n') + '\n\n' +
-    '## Categorías de la app (tipo · categoría (veces usada): ejemplos de descripción)\n' + categorias.join('\n') + '\n\n' +
-    '## Últimos movimientos registrados (fecha | tipo | categoría | descripción | valor)\n' + recientes.join('\n') + '\n\n' +
-    '## Pedidos con saldo pendiente (id | cliente | descripción | total | saldo)\n' + (pedidos.join('\n') || '(ninguno)');
+    conv.map(c => c.de + ': ' + c.texto).join('\n') + '\n\n' + general;
 }
 
 function claude_(modelo, sistema, usuario, esquema, effort) {
@@ -594,6 +648,7 @@ function leerEstadoApp_() {
 
 // ════════════════════ UTILIDADES ════════════════════
 
+function hoy_() { return Utilities.formatDate(new Date(), 'America/Bogota', 'yyyy-MM-dd'); }
 function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
 function setProp_(k, v) { PropertiesService.getScriptProperties().setProperty(k, String(v)); }
 

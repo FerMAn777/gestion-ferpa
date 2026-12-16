@@ -58,10 +58,18 @@ Hazlo en orden. Necesitas un computador, el celular Android de Nequi y el celula
 ### A1. Tener el token del bot
 Ya lo renovaste con @BotFather. Tenlo a mano, pero **no lo pegues en ningún chat**. Solo se pega en el paso C3.
 
-### A2. Crear el grupo
-1. En Telegram crea un grupo nuevo, por ejemplo **"FERPA movimientos"**, con tu papá.
-2. Agrega el bot al grupo: *Información del grupo → Agregar miembros → busca el nombre de tu bot*.
+### A2. Dejar que el bot lea todo lo del grupo
+Este paso es necesario para poder anotar movimientos en efectivo escribiendo normal, sin responder a un mensaje del bot.
+1. En **@BotFather** escribe `/setprivacy`.
+2. Elige tu bot y luego **Disable**.
+
+> Hazlo **antes** de agregar el bot al grupo. Si el bot ya estaba en el grupo, sácalo y vuelve a agregarlo para que tome el cambio.
+
+### A3. Crear el grupo
+1. En Telegram crea un **grupo** (no un chat privado con el bot), por ejemplo **"FERPA Movimientos Nequi Efectivo"**.
+2. Agrega a tu papá y al bot: *Información del grupo → Agregar miembros → busca el nombre de tu bot*.
 3. Escribe en el grupo: `/start`
+4. Cada uno escribe una vez en el grupo `/soy hijo` (tú) o `/soy padre` (tu papá). Así el bot sabe de qué efectivo sale lo que cada uno anota.
 
 ## FASE B · Claude
 
@@ -212,7 +220,10 @@ Responde a un movimiento del bot con una **nota de voz**. El bot contesta *🎤 
 
 ## Cómo se usa en el día a día
 
-- **Responde siempre al mensaje del bot** (mantener presionado → Responder), con texto o con nota de voz.
+- **Movimientos de Nequi:** el bot pregunta solo. **Responde al mensaje del bot** (mantener presionado → Responder), con texto o con nota de voz.
+- **Movimientos en efectivo:** escríbanlos normal en el grupo, sin responder a nada. Por ejemplo: *"pagué 20 mil de gasolina en efectivo"*, *"me dieron 150 mil de abono del pedido de Juan"* o *"le pagué 70 mil a Angie"*. El bot los anota en la caja de efectivo de quien escribe y pregunta si le falta algo.
+- Los saludos y comentarios ("ok", "gracias") el bot los ignora.
+- `/ayuda` muestra cómo usar el bot.
 - Si el bot necesita más datos, hace una pregunta. Respóndela de la misma forma.
 - `/pendientes` vuelve a mandar los movimientos que nadie ha explicado todavía.
 - Cuando el movimiento queda registrado, el bot confirma con ✅.
