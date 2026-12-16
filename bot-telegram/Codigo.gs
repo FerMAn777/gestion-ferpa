@@ -20,6 +20,7 @@
  *     TELEGRAM_BOT_TOKEN   (de @BotFather)
  *     ANTHROPIC_API_KEY    (de console.anthropic.com)
  *     CLAVE_CELULAR        (una palabra secreta inventada por ustedes, para MacroDroid)
+ *     GOOGLE_SPEECH_KEY    (opcional, para entender notas de voz)
  *
  * Primera vez: ejecuta paso1_conectarGrupo() y luego paso2_activar().
  */
@@ -251,7 +252,7 @@ function revisarTelegram_() {
   ups.forEach(u => {
     setProp_('TG_OFFSET', u.update_id + 1);
     const m = u.message;
-    if (!m || !m.text || String(m.chat.id) !== String(prop_('TELEGRAM_CHAT_ID'))) return;
+    if (!m || !(m.text || m.voice) || String(m.chat.id) !== String(prop_('TELEGRAM_CHAT_ID'))) return;
     try {
       atenderMensaje_(m);
     } catch (e) {
@@ -262,7 +263,8 @@ function revisarTelegram_() {
 }
 
 function atenderMensaje_(m) {
-  const texto = m.text.trim();
+  const esVoz = !m.text;
+  let texto = esVoz ? '' : m.text.trim();
   const hoja = hojaBot_();
   const pendientes = filasBot_(hoja).filter(f => f.estado === 'pendiente');
 
@@ -291,22 +293,28 @@ function atenderMensaje_(m) {
     return;
   }
 
+  if (esVoz) {
+    texto = transcribir_(m.voice);
+    if (!texto) { enviar_('🎤 No pude entender la nota de voz. ¿La pueden escribir?', m.message_id); return; }
+  }
+  const oido = esVoz ? '🎤 Entendí: "' + texto + '"\n' : '';
+
   const autor = [m.from.first_name, m.from.last_name].filter(Boolean).join(' ');
   const conv = JSON.parse(fila.conversacion || '[]');
-  conv.push({ de: autor, texto: texto });
+  conv.push({ de: autor, texto: (esVoz ? '(nota de voz) ' : '') + texto });
 
   const r = claude_(CONFIG.MODELO_ENTENDER, SISTEMA_INTERPRETAR, contextoInterpretar_(fila, conv), ESQUEMA_INTERPRETAR, 'medium');
 
   if (r.accion === 'preguntar') {
     conv.push({ de: 'bot', texto: r.pregunta });
-    const p = enviar_('🤔 ' + r.pregunta, m.message_id);
+    const p = enviar_(oido + '🤔 ' + r.pregunta, m.message_id);
     actualizarFilaBot_(hoja, fila, { conversacion: JSON.stringify(conv), mensajes_bot: fila.mensajes_bot + ',' + p.message_id });
     return;
   }
 
   if (r.tipo === 'omitir') {
     actualizarFilaBot_(hoja, fila, { estado: 'omitido', conversacion: JSON.stringify(conv), resumen: r.resumen });
-    enviar_('👌 No lo registro en la app: ' + r.resumen, m.message_id);
+    enviar_(oido + '👌 No lo registro en la app: ' + r.resumen, m.message_id);
     return;
   }
 
@@ -314,7 +322,7 @@ function atenderMensaje_(m) {
   hojaBandeja_().appendRow([idBandeja, new Date(), r.tipo, r.pedido, r.cliente, Number(fila.valor),
                             fila.fecha, r.categoria, r.nota, '', '', '', '', '', r.caja].map(celda_));
   actualizarFilaBot_(hoja, fila, { estado: 'registrado', conversacion: JSON.stringify(conv), bandeja_id: idBandeja, resumen: r.resumen });
-  enviar_('✅ Anotado: ' + r.resumen + '\n(Se registra en la app en cuanto alguien la abra.)', m.message_id);
+  enviar_(oido + '✅ Anotado: ' + r.resumen + '\n(Se registra en la app en cuanto alguien la abra.)', m.message_id);
 }
 
 // ════════════════════ 3. RESULTADO EN LA APP ════════════════════
@@ -480,6 +488,38 @@ function claude_(modelo, sistema, usuario, esquema, effort) {
   const t = (j.content || []).find(b => b.type === 'text');
   if (!t) throw new Error('Claude no devolvió respuesta');
   return JSON.parse(t.text);
+}
+
+// ════════════════════ NOTAS DE VOZ ════════════════════
+
+/**
+ * Claude no recibe audio: la nota de voz se convierte en texto con Google
+ * Speech-to-Text (los primeros 60 minutos al mes son gratis) y ese texto se le pasa a Claude.
+ * Necesita la propiedad GOOGLE_SPEECH_KEY. Notas de hasta 1 minuto.
+ */
+function transcribir_(voz) {
+  const clave = prop_('GOOGLE_SPEECH_KEY');
+  if (!clave) throw new Error('Las notas de voz no están configuradas (falta GOOGLE_SPEECH_KEY). Por ahora escriban la respuesta');
+  if ((voz.duration || 0) > 59) throw new Error('La nota de voz dura más de 1 minuto. Manden una más corta o escriban');
+  const archivo = tg_('getFile', { file_id: voz.file_id });
+  const audio = UrlFetchApp.fetch('https://api.telegram.org/file/bot' + prop_('TELEGRAM_BOT_TOKEN') + '/' + archivo.file_path).getBlob().getBytes();
+  const r = UrlFetchApp.fetch('https://speech.googleapis.com/v1/speech:recognize?key=' + encodeURIComponent(clave), {
+    method: 'post',
+    contentType: 'application/json',
+    muteHttpExceptions: true,
+    payload: JSON.stringify({
+      config: {
+        encoding: 'OGG_OPUS', sampleRateHertz: 48000, languageCode: 'es-CO',
+        enableAutomaticPunctuation: true,
+        // Palabras que usan seguido, para que las reconozca mejor
+        speechContexts: [{ phrases: ['Fercho', 'Fermín Padre', 'Fermín Hijo', 'abono socio', 'Portofino', 'pedido', 'Nequi', 'Angie', 'María', 'Teotiste', 'plotter', 'DTF'] }],
+      },
+      audio: { content: Utilities.base64Encode(audio) },
+    }),
+  });
+  const j = JSON.parse(r.getContentText());
+  if (r.getResponseCode() !== 200) throw new Error('Google Speech ' + r.getResponseCode() + ': ' + ((j.error && j.error.message) || '').slice(0, 200));
+  return (j.results || []).map(x => x.alternatives && x.alternatives[0] ? x.alternatives[0].transcript : '').join(' ').trim();
 }
 
 // ════════════════════ TELEGRAM ════════════════════
